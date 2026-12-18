@@ -27,18 +27,35 @@ FALLBACK_REPLY = (
 last_replied_at = {}
 
 
-def send_message(chat_id: int, text: str) -> None:
+def send_telegram_reply(chat_id: int, text: str, business_connection_id: str | None = None) -> None:
     if not BOT_TOKEN:
+        print("ERROR: BOT_TOKEN is missing", flush=True)
         return
-    requests.post(
-        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
-        json={"chat_id": chat_id, "text": text[:4096]},
-        timeout=15,
-    )
+
+    payload = {
+        "chat_id": chat_id,
+        "text": text[:4096],
+    }
+    endpoint = "sendMessage"
+
+    if business_connection_id:
+        endpoint = "sendBusinessMessage"
+        payload["business_connection_id"] = business_connection_id
+
+    try:
+        res = requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/{endpoint}",
+            json=payload,
+            timeout=15,
+        )
+        print(f"TELEGRAM {endpoint} status={res.status_code} body={res.text}", flush=True)
+    except Exception as exc:
+        print(f"TELEGRAM SEND ERROR: {exc}", flush=True)
 
 
 def ask_gemini(user_text: str) -> str:
     if not GEMINI_API_KEY:
+        print("ERROR: GEMINI_API_KEY is missing", flush=True)
         return FALLBACK_REPLY
 
     url = (
@@ -53,13 +70,18 @@ def ask_gemini(user_text: str) -> str:
     try:
         res = requests.post(url, json=payload, timeout=20)
         if res.status_code != 200:
+            print(f"GEMINI HTTP {res.status_code}: {res.text}", flush=True)
             return FALLBACK_REPLY
         data = res.json()
         candidates = data.get("candidates") or []
         parts = ((candidates[0].get("content") or {}).get("parts")) if candidates else []
         reply = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
-        return reply if reply else FALLBACK_REPLY
-    except Exception:
+        if not reply:
+            print(f"GEMINI EMPTY REPLY: {data}", flush=True)
+            return FALLBACK_REPLY
+        return reply
+    except Exception as exc:
+        print(f"GEMINI EXCEPTION: {exc}", flush=True)
         return FALLBACK_REPLY
 
 
@@ -68,10 +90,26 @@ def webhook():
     if WEBHOOK_SECRET:
         header_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
         if header_secret != WEBHOOK_SECRET:
+            print(f"SECRET MISMATCH got={header_secret!r}", flush=True)
             return jsonify({"ok": False}), 403
 
     data = request.get_json(silent=True) or {}
-    msg = data.get("message") or data.get("edited_message")
+    print("INCOMING UPDATE:", data, flush=True)
+
+    business_conn_id = None
+    msg = None
+
+    if data.get("business_message"):
+        msg = data["business_message"]
+        business_conn_id = msg.get("business_connection_id")
+    elif data.get("edited_business_message"):
+        msg = data["edited_business_message"]
+        business_conn_id = msg.get("business_connection_id")
+    elif data.get("message"):
+        msg = data["message"]
+    elif data.get("edited_message"):
+        msg = data["edited_message"]
+
     if not msg:
         return jsonify({"ok": True}), 200
 
@@ -84,14 +122,16 @@ def webhook():
     now = time.time()
     prev = last_replied_at.get(chat_id, 0)
     if now - prev < COOLDOWN_SECONDS:
+        print(f"COOLDOWN ACTIVE for chat_id={chat_id}", flush=True)
         return jsonify({"ok": True}), 200
 
     if msg.get("voice") or msg.get("audio"):
         last_replied_at[chat_id] = now
-        send_message(
+        send_telegram_reply(
             chat_id,
             "أهلاً بك، أنا هرهور مساعده الشخصي 🌹 بما أنه غير متصل بالإنترنت حالياً، "
             "يرجى كتابة رسالتك نصاً حتى يتمكن من متابعتها فور عودة الإنترنت.",
+            business_connection_id=business_conn_id,
         )
         return jsonify({"ok": True}), 200
 
@@ -101,7 +141,7 @@ def webhook():
 
     last_replied_at[chat_id] = now
     reply_text = ask_gemini(text)
-    send_message(chat_id, reply_text)
+    send_telegram_reply(chat_id, reply_text, business_connection_id=business_conn_id)
     return jsonify({"ok": True}), 200
 
 
