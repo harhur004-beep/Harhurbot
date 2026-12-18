@@ -9,6 +9,7 @@ BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 COOLDOWN_SECONDS = int(os.environ.get("COOLDOWN_SECONDS", "900"))
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite").strip()
 
 SYSTEM_INSTRUCTION = """
 اسمك "هرهور"، وأنت مساعدي الشخصي الذكي. وضّح لمن يراسلك أنك "هرهور" مساعدي الشخصي، حتى لا يظن أحد أنني أنا من يرد مباشرةً.
@@ -32,23 +33,46 @@ def send_telegram_reply(chat_id: int, text: str, business_connection_id: str | N
         print("ERROR: BOT_TOKEN is missing", flush=True)
         return
 
-    payload = {
-        "chat_id": chat_id,
-        "text": text[:4096],
-    }
-    endpoint = "sendMessage"
-
-    if business_connection_id:
-        endpoint = "sendBusinessMessage"
-        payload["business_connection_id"] = business_connection_id
+    trimmed_text = text[:4096]
+    base_url = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
     try:
-        res = requests.post(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/{endpoint}",
-            json=payload,
+        if business_connection_id:
+            res = requests.post(
+                f"{base_url}/sendBusinessMessage",
+                json={
+                    "business_connection_id": business_connection_id,
+                    "chat_id": chat_id,
+                    "text": trimmed_text,
+                },
+                timeout=15,
+            )
+            print(f"TELEGRAM sendBusinessMessage status={res.status_code} body={res.text}", flush=True)
+            if res.status_code == 200:
+                return
+
+            fallback_res = requests.post(
+                f"{base_url}/sendMessage",
+                json={
+                    "business_connection_id": business_connection_id,
+                    "chat_id": chat_id,
+                    "text": trimmed_text,
+                },
+                timeout=15,
+            )
+            print(
+                f"TELEGRAM sendMessage(with business_id) status={fallback_res.status_code} body={fallback_res.text}",
+                flush=True,
+            )
+            if fallback_res.status_code == 200:
+                return
+
+        plain_res = requests.post(
+            f"{base_url}/sendMessage",
+            json={"chat_id": chat_id, "text": trimmed_text},
             timeout=15,
         )
-        print(f"TELEGRAM {endpoint} status={res.status_code} body={res.text}", flush=True)
+        print(f"TELEGRAM sendMessage status={plain_res.status_code} body={plain_res.text}", flush=True)
     except Exception as exc:
         print(f"TELEGRAM SEND ERROR: {exc}", flush=True)
 
@@ -60,7 +84,7 @@ def ask_gemini(user_text: str) -> str:
 
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
     )
     payload = {
         "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
