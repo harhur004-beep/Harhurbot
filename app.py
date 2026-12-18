@@ -1,0 +1,110 @@
+import os
+import time
+import requests
+from flask import Flask, request, jsonify
+
+app = Flask(__name__)
+
+BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
+COOLDOWN_SECONDS = int(os.environ.get("COOLDOWN_SECONDS", "900"))
+
+SYSTEM_INSTRUCTION = """
+اسمك "هرهور"، وأنت مساعدي الشخصي الذكي. وضّح لمن يراسلك أنك "هرهور" مساعدي الشخصي، حتى لا يظن أحد أنني أنا من يرد مباشرةً.
+كن لبقاً، ودوداً، ومرناً، ويمكنك استخدام إيموجي لطيفة أو ورود 🌹 عند اللزوم دون مبالغة.
+- إذا قال أحد "السلام عليكم"، رد بـ: "وعليكم السلام ورحمة الله وبركاته، أهلاً بك، تفضل". وإذا قال "مرحبا" أو ما شابه، رحّب به بلباقة.
+- أجب على الأسئلة العامة أو أي موضوع تعرفه بشكل ذكي ومفيد ولا تقيّد نفسك برد جامد.
+- إذا سألك أحد عن أمر خاص بي أو عن موعد رجوعي أو شيء لا تعرفه، وضّح بلباقة أنني غير متصل بالإنترنت حالياً وأنني سأرد عليه بمجرد عودة الإنترنت، دون ذكر أي اسم ودون تكرار عبارة "غير متصل" في كل رسالة.
+- إذا أرسل أحد رسالة صوتية، اطلب منه بلطف أن يكتب رسالته نصاً لأنني غير متصل حالياً وسأتابعها عند عودة الإنترنت.
+""".strip()
+
+FALLBACK_REPLY = (
+    "أهلاً بك، أنا هرهور مساعده الشخصي. يبدو أنني غير متصل حالياً أو هناك ضغط مؤقت؛ "
+    "يرجى ترك رسالتك كتابةً وسأتابعها أو يرد عليك فور عودة الإنترنت 🌹"
+)
+
+last_replied_at = {}
+
+
+def send_message(chat_id: int, text: str) -> None:
+    if not BOT_TOKEN:
+        return
+    requests.post(
+        f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+        json={"chat_id": chat_id, "text": text[:4096]},
+        timeout=15,
+    )
+
+
+def ask_gemini(user_text: str) -> str:
+    if not GEMINI_API_KEY:
+        return FALLBACK_REPLY
+
+    url = (
+        "https://generativelanguage.googleapis.com/v1beta/models/"
+        f"gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}"
+    )
+    payload = {
+        "system_instruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+        "contents": [{"parts": [{"text": user_text}]}],
+    }
+
+    try:
+        res = requests.post(url, json=payload, timeout=20)
+        if res.status_code != 200:
+            return FALLBACK_REPLY
+        data = res.json()
+        candidates = data.get("candidates") or []
+        parts = ((candidates[0].get("content") or {}).get("parts")) if candidates else []
+        reply = "".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip()
+        return reply if reply else FALLBACK_REPLY
+    except Exception:
+        return FALLBACK_REPLY
+
+
+@app.post("/webhook")
+def webhook():
+    if WEBHOOK_SECRET:
+        header_secret = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if header_secret != WEBHOOK_SECRET:
+            return jsonify({"ok": False}), 403
+
+    data = request.get_json(silent=True) or {}
+    msg = data.get("message") or data.get("edited_message")
+    if not msg:
+        return jsonify({"ok": True}), 200
+
+    chat = msg.get("chat", {})
+    chat_id = chat.get("id")
+    chat_type = chat.get("type", "")
+    if not chat_id or chat_type != "private":
+        return jsonify({"ok": True}), 200
+
+    now = time.time()
+    prev = last_replied_at.get(chat_id, 0)
+    if now - prev < COOLDOWN_SECONDS:
+        return jsonify({"ok": True}), 200
+
+    if msg.get("voice") or msg.get("audio"):
+        last_replied_at[chat_id] = now
+        send_message(
+            chat_id,
+            "أهلاً بك، أنا هرهور مساعده الشخصي 🌹 بما أنه غير متصل بالإنترنت حالياً، "
+            "يرجى كتابة رسالتك نصاً حتى يتمكن من متابعتها فور عودة الإنترنت.",
+        )
+        return jsonify({"ok": True}), 200
+
+    text = (msg.get("text") or "").strip()
+    if not text or text.startswith("/"):
+        return jsonify({"ok": True}), 200
+
+    last_replied_at[chat_id] = now
+    reply_text = ask_gemini(text)
+    send_message(chat_id, reply_text)
+    return jsonify({"ok": True}), 200
+
+
+@app.get("/")
+def health():
+    return jsonify({"status": "running"}), 200
